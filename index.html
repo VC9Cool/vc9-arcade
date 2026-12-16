@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+<title>Moss Dungeon</title>
+<style>
+html, body { margin: 0; padding: 0; height: 100%; background: #050a07; overflow: hidden; touch-action: none; }
+#canvas { display: block; outline: none; }
+#load { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px;
+	background: radial-gradient(ellipse at 50% 42%, #16261a 0%, #0a130d 55%, #040705 100%); transition: opacity .6s; cursor: default; user-select: none; }
+#load canvas { image-rendering: pixelated; max-width: 88vw; }
+#load p { margin: 0; font: 16px/1.5 "Open Sans", "Segoe UI", system-ui, sans-serif; color: #a3b8a3; text-align: center; max-width: 80vw; min-height: 1.5em; }
+#load.ready { cursor: pointer; }
+#load.ready #tip { color: #b8ff80; animation: breathe 1.6s ease-in-out infinite; }
+#load.gone { opacity: 0; pointer-events: none; }
+#load.bad #tip { color: #ffb0a0; }
+@keyframes breathe { 50% { opacity: .45; } }
+</style>
+<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+
+<script>
+// ---- What a browser does badly, done here before the engine starts ----
+(() => {
+	const P = window.WebGL2RenderingContext && WebGL2RenderingContext.prototype;
+	if (!P) return;
+	const { getParameter, enable, disable, bindFramebuffer, checkFramebufferStatus, shaderSource, deleteFramebuffer } = P;
+	// The engine asks the graphics card for its own state every frame, and each question
+	// stalls until the card has caught up. These two can be remembered instead.
+	P.enable = function (c) { if (c === 3089) this._scissor = true; return enable.call(this, c); };
+	P.disable = function (c) { if (c === 3089) this._scissor = false; return disable.call(this, c); };
+	P.bindFramebuffer = function (t, f) { if (t !== 36008) this._fb = f; return bindFramebuffer.call(this, t, f); };
+	P.deleteFramebuffer = function (f) { if (this._fb === f) this._fb = null; return deleteFramebuffer.call(this, f); };
+	P.getParameter = function (p) {
+		if (p === 3089) return !!this._scissor;
+		if (p === 36006) return this._fb || null;
+		return getParameter.call(this, p);
+	};
+	// A framebuffer that was complete once is not asked about again.
+	P.checkFramebufferStatus = function (t) {
+		const f = t === 36008 ? null : this._fb;
+		if (f && f._ok) return 36053;
+		const r = checkFramebufferStatus.call(this, t);
+		if (f && r === 36053) f._ok = true;
+		return r;
+	};
+	// The game has no area lights, yet their code makes every shader five times slower to
+	// compile on Windows.
+	const trim = s => {
+		if (!s.includes('MAX_FORWARD_LIGHTS')) return s;
+		// For every material the engine first makes versions with everything switched on. No
+		// object here has a light map, so those are never drawn with: an empty one will do.
+		if (!s.slice(0, 1500).includes('#define DISABLE_LIGHTMAP\n'))
+			return s.includes('gl_FragCoord') || s.includes('frag_color') ? '#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main() { c = vec4(0.0); }\n' : '#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n';
+		return s.replace('#version 300 es\n', '#version 300 es\n#define DISABLE_LIGHT_AREA\n');
+	};
+	P.shaderSource = function (h, s) { s = trim(s); if (window.MD_REC) MD_REC.source(h, s); return shaderSource.call(this, h, s); };
+
+	// tools/web/record.mjs opens the page with #record to note every shader the game makes.
+	if (location.hash === '#record') {
+		const src = new WeakMap(), parts = new WeakMap(), vary = new WeakMap();
+		window.MD_REC = { list: [], source: (h, s) => src.set(h, s) };
+		const { attachShader, linkProgram, transformFeedbackVaryings } = P;
+		P.attachShader = function (p, h) { (parts.get(p) || parts.set(p, []).get(p)).push([this.getShaderParameter(h, 35663), src.get(h)]); return attachShader.call(this, p, h); };
+		P.transformFeedbackVaryings = function (p, v, m) { vary.set(p, [v, m]); return transformFeedbackVaryings.call(this, p, v, m); };
+		P.linkProgram = function (p) { MD_REC.list.push([parts.get(p).sort((a, b) => b[0] - a[0] || 0).map(x => x[1]), vary.get(p) || null]); return linkProgram.call(this, p); };
+	}
+
+	// Compiles every shader the game is known to need on a spare canvas, many at a time and
+	// without holding up the page. The browser keeps the results, so the game's own
+	// compiling, one by one and blocking, is over in no time.
+	window.mdWarm = async onProgress => {
+		if (window.MD_REC) return;
+		const r = await fetch('shaders.bin');
+		if (!r.ok) return;
+		let b = await r.arrayBuffer();
+		const u = new Uint8Array(b);
+		if (u[0] === 0x1f && u[1] === 0x8b) b = await new Response(new Response(b).body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+		const { lines, programs } = JSON.parse(new TextDecoder().decode(b));
+		// Set up exactly as the engine sets up its own, down to the extensions it switches on:
+		// otherwise the browser files the results apart and compiles everything again.
+		const g = document.createElement('canvas').getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
+		if (!g) return;
+		['WEBGL_multi_draw', 'EXT_polygon_offset_clamp', 'EXT_clip_control', 'WEBGL_polygon_mode', 'ANGLE_instanced_arrays', 'OES_vertex_array_object', 'WEBGL_draw_buffers',
+			'WEBGL_draw_instanced_base_vertex_base_instance', 'WEBGL_multi_draw_instanced_base_vertex_base_instance', 'EXT_disjoint_timer_query_webgl2', 'EXT_color_buffer_float',
+			'EXT_color_buffer_half_float', 'EXT_conservative_depth', 'EXT_depth_clamp', 'EXT_float_blend', 'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
+			'EXT_texture_filter_anisotropic', 'EXT_texture_norm16', 'KHR_parallel_shader_compile', 'NV_shader_noperspective_interpolation', 'OES_texture_float_linear',
+			'WEBGL_blend_func_extended', 'WEBGL_clip_cull_distance', 'WEBGL_compressed_texture_astc', 'WEBGL_compressed_texture_etc', 'WEBGL_compressed_texture_etc1',
+			'WEBGL_compressed_texture_s3tc', 'WEBGL_compressed_texture_s3tc_srgb', 'OVR_multiview2'].forEach(e => g.getExtension(e));
+		const x = g.getExtension('KHR_parallel_shader_compile');
+		if (!x) return;
+		const text = runs => { const o = []; for (let i = 0; i < runs.length; i += 2) for (let k = 0; k < runs[i + 1]; k++) o.push(lines[runs[i] + k]); return o.join('\n'); };
+		const make = ([v, f, t]) => {
+			const p = g.createProgram();
+			[[35633, v], [35632, f]].forEach(([k, s]) => { const h = g.createShader(k); shaderSource.call(g, h, text(s)); g.compileShader(h); g.attachShader(p, h); });
+			if (t) g.transformFeedbackVaryings(p, t[0], t[1]);
+			g.linkProgram(p);
+			return p;
+		};
+		const done = p => g.getProgramParameter(p, x.COMPLETION_STATUS_KHR);
+		const until = async (list, report) => {
+			const n = list.length, t0 = performance.now(), left = list.slice();
+			while (left.length && performance.now() - t0 < 30000) {
+				await new Promise(r => setTimeout(r, 30));
+				for (let i = left.length - 1; i >= 0; i--) if (done(left[i])) left.splice(i, 1);
+				if (report) report(1 - left.length / n);
+			}
+			return [n, left.length, Math.round(performance.now() - t0)];
+		};
+		// They are listed in the order the game meets them. The title and the first floor are
+		// worth waiting for; the rest can finish behind the title screen.
+		const cut = Math.ceil(programs.length * 0.42);
+		const first = programs.slice(0, cut).map(make);
+		window.MD_WARM = await until(first, onProgress);
+		window.mdRest = (async () => {
+			const rest = programs.slice(cut);
+			// (one at a time, with a breath in between, so the title screen keeps moving)
+			for (const p of rest) { await until([make(p)]); await new Promise(r => setTimeout(r, 40)); }
+			MD_WARM.push('and ' + rest.length + ' more');
+		})();
+		window.mdSpare = g;   // (kept: some browsers drop what a dead canvas compiled)
+	};
+})();
+</script>
+</head>
+<body>
+<canvas id="canvas">Your browser does not support the canvas tag.</canvas>
+<noscript>Moss Dungeon needs JavaScript.</noscript>
+<div id="load">
+	<canvas id="art" width="240" height="76" style="width: 720px"></canvas>
+	<p id="tip">&nbsp;</p>
+</div>
+<script src="index.js"></script>
+<script>
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":11887148,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+(async () => {
+	const load = document.getElementById('load'), tip = document.getElementById('tip'), cv = document.getElementById('canvas');
+	// ---- the title in the game's own rune letters, and a vine that grows as it loads
+	const G = { M: '#...#,##.##,#.#.#,#.#.#,#...#,#...#,#...#', O: '.###.,#...#,#...#,#...#,#...#,#...#,.###.', S: '.####,#....,#....,.###.,....#,....#,####.',
+		D: '###..,#..#.,#...#,#...#,#...#,#..#.,###..', U: '#...#,#...#,#...#,#...#,#...#,#...#,.###.', N: '#...#,##..#,#.#.#,#.#.#,#..##,#...#,#...#',
+		G: '.###.,#...#,#....,#.###,#...#,#...#,.###.', E: '#####,#....,#....,####.,#....,#....,#####' };
+	const a = document.getElementById('art').getContext('2d');
+	const px = (x, y, c, w = 1, h = 1) => { a.fillStyle = c; a.fillRect(x, y, w, h); };
+	const rnd = n => { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); };
+	const PX = 3;
+	function draw(k, t) {
+		a.clearRect(0, 0, 240, 76);
+		let x = 16;
+		for (const ch of 'MOSS DUNGEON') {
+			if (ch === ' ') { x += 4 * PX; continue; }
+			G[ch].split(',').forEach((row, y) => [...row].forEach((c, i) => { if (c !== '#') return;
+				const X = x + i * PX, Y = 8 + y * PX; px(X + 1, Y + 2, '#020403', PX, PX); px(X, Y, y < 2 ? '#c9d2c6' : y < 5 ? '#a4aea2' : '#7f897e', PX, PX);
+				const top = !(y && G[ch].split(',')[y - 1][i] === '#');
+				if (top && rnd(X * 3.1 + y) < 0.25 + k * 0.75) { px(X, Y - 1, '#57993d', PX, 2); px(X + (X % 3), Y - 2, '#9adb5c'); } }));
+			x += 6 * PX;
+		}
+		// the trough and the vine in it
+		const L = 30, R = 210, y = 54, w = (R - L) * k;
+		px(L - 3, y - 3, '#020403', R - L + 6, 12); px(L - 2, y - 2, '#39443b', R - L + 4, 10); px(L, y, '#0b120d', R - L, 6);
+		px(L, y + 1, '#2b5a22', w, 4); px(L, y + 1, '#57993d', w, 2);
+		for (let i = 6; i < w - 2; i += 9) { const u = (i / 9) % 2 | 0, s = Math.sin(t / 500 + i) > 0.6 ? 1 : 0; px(L + i, u ? y + 5 : y - 1 - s, '#9adb5c', 3, 2); px(L + i + 1, u ? y + 7 : y - 2 - s, '#6fb646', 2, 1); }
+		if (w > 4) { px(L + w - 1, y, '#b8ff80', 2, 5); px(L + w, y - 2, '#b8ff80', 3, 2); }
+	}
+	const tips = ['Roll through bullets: nothing can touch you halfway.', 'Flip a table and it becomes your wall.', 'A Blank wipes every enemy bullet from the room.',
+		'Red barrels explode, for everyone in range.', 'Cracked walls hide something. A Blank or an explosion opens them.', 'Trial Chambers are optional. Their boons are worth the puzzle.',
+		'Every hero has a different right mouse button.'];
+	let part = { game: 0, warm: 0 }, shown = 0, alive = true, n = Math.floor(Math.random() * tips.length);
+	const say = () => { tip.textContent = tips[n++ % tips.length]; };
+	say();
+	const turn = setInterval(say, 4200);
+	(function frame(t) {
+		if (!alive) return;
+		shown += (Math.min(1, part.game * 0.7 + part.warm * 0.3) - shown) * 0.12;
+		draw(shown > 0.995 ? 1 : shown, t || 0);
+		requestAnimationFrame(frame);
+	})();
+	const fail = m => { clearInterval(turn); load.classList.add('bad'); tip.textContent = m; };
+
+	const missing = Engine.getMissingFeatures({ threads: false });
+	if (missing.length) return fail('This browser cannot run the game. It is missing: ' + missing.join(', '));
+	try {
+		const exe = GODOT_CONFIG.executable, pack = exe + '.pck';
+		const engine = new Engine({ ...GODOT_CONFIG, onProgress: (c, t) => { if (t > 0) part.game = c / t; } });
+		const warm = window.mdWarm ? mdWarm(v => { part.warm = v; }).catch(e => console.warn('shaders were not prepared', e)) : null;
+		await Promise.all([engine.init(exe), engine.preloadFile(pack, pack), warm]);
+		part = { game: 1, warm: 1 };
+		await engine.start({ args: ['--main-pack', pack, ...GODOT_CONFIG.args] });
+	} catch (e) {
+		console.error(e);
+		return fail('The game could not start: ' + (e && e.message ? e.message : e));
+	}
+	// ---- one click, so the browser lets the music play and gives the game the keyboard
+	shown = 1; draw(1, 0);
+	clearInterval(turn);
+	load.classList.add('ready');
+	tip.textContent = 'Click to begin';
+	const go = e => {
+		if (!alive) return;
+		alive = false;
+		if (e && e.preventDefault) e.preventDefault();
+		removeEventListener('keydown', go, true);
+		cv.focus();
+		const r = cv.getBoundingClientRect(), o = { clientX: r.left + 2, clientY: r.top + 2, button: 1, buttons: 4, bubbles: true };
+		cv.dispatchEvent(new MouseEvent('mousedown', o));
+		cv.dispatchEvent(new MouseEvent('mouseup', { ...o, buttons: 0 }));
+		load.classList.add('gone');
+		setTimeout(() => load.remove(), 700);
+	};
+	load.addEventListener('pointerdown', go);
+	addEventListener('keydown', go, true);
+	window.mdGo = go;
+})();
+</script>
+</body>
+</html>
+
